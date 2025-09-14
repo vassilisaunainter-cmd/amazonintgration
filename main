@@ -1,0 +1,560 @@
+// =================================================================================
+// --- ⚙️ НАСТРОЙКИ СКРИПТА ---
+// =================================================================================
+
+const PROPS = PropertiesService.getScriptProperties();
+const CACHE = CacheService.getScriptCache();
+
+const CRM_API_KEY = 'crm';
+const SALES_API_KEY = 'sales';
+const INVENTORY_API_KEY = 'inventory'; 
+const SETTINGS = {
+  transportSKU: "transport",
+  defaultWarehouseID: 1,
+  defaultCountryCode: "+49",
+  defaultAddressTypeId: 1,
+  defaultBusinessTypeId: 32,
+  bulkRequestSize: 50,
+  columnNames: {
+    amazonOrderId: "order-id", sku: "sku", itemPrice: "item-price", shippingPrice: "shipping-price",
+    email: "buyer-email", isBusiness: "is-business-order", buyerName: "buyer-name",
+    recipientName: "recipient-name", address1: "ship-address-1", address2: "ship-address-2",
+    city: "ship-city", zipCode: "ship-postal-code", countryCode: "ship-country", phone: "ship-phone-number",
+    customerStatus: "CustomerStatus", erplyCustomerId: "ErplyCustomerID",
+    addressStatus: "AddressStatus", suggestedAddress: "SuggestedAddress",
+    orderStatus: "OrderStatus"
+  }
+};
+
+const EU_COUNTRY_CODES = ["AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"];
+const COUNTRY_PREFIXES = {"AT": "+43", "BE": "+32", "BG": "+359", "HR": "+385", "CY": "+357", "CZ": "+420", "DK": "+45", "EE": "+372", "FI": "+358", "FR": "+33", "DE": "+49", "GR": "+30", "HU": "+36", "IE": "+353", "IT": "+39", "LV": "+371", "LT": "+370", "LU": "+352", "MT": "+356", "NL": "+31", "PL": "+48", "PT": "+351", "RO": "+40", "SK": "+421", "SI": "+386", "ES": "+34", "SE": "+46", "GB": "+44", "CH": "+41", "NO": "+47"};
+const COUNTRY_CODE_TO_GROUP_NAME = {"AT": "Austria", "BE": "Belgia", "BG": "Bulgaaria", "HR": "Horvaatia", "CY": "Küpros", "CZ": "Tšehhi", "DK": "Taani", "EE": "Eesti", "FI": "Soome", "FR": "Prantsusmaa", "DE": "Saksamaa", "GER": "Saksamaa", "GR": "Kreeka", "HU": "Ungari", "IE": "Iirimaa", "IT": "Itaalia", "LV": "Läti", "LT": "Leedu", "LU": "Luksemburg", "MT": "Malta", "NL": "Madalmaad", "PL": "Poola", "PT": "Portugal", "RO": "Rumeenia", "SK": "Slovakkia", "SI": "Sloveenia", "ES": "Hispania", "SE": "Rootsi", "GB": "Ühendkuningriik", "CH": "Šveits", "NO": "Norra"};
+
+// =================================================================================
+// --- UI (МЕНЮ В ТАБЛИЦЕ) ---
+// =================================================================================
+
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  const debugMenu = ui.createMenu('⚙️ ОТЛАДКА')
+      .addItem('Показать API эндпоинты', 'debug_showApiEndpoints')
+      .addItem('Показать ИМЕНА ГРУПП клиентов', 'debug_showAllGroupNames')
+      .addItem('Показать ТИПЫ БИЗНЕС-КЛИЕНТОВ', 'debug_showBusinessCustomerTypes')
+      .addItem('АНАЛИЗ ЗАКАЗА ПО НОМЕРУ', 'debug_findAndAnalyzeOrder')
+      .addItem('Найти ID склада по имени', 'debug_findWarehouseIDByName')
+      .addItem('Найти товар по SKU', 'debug_findProductBySKU');
+
+  ui.createMenu('➡️ Erply Creator (v15.1 FINAL)')
+    .addItem('1. Причесать номера телефонов', 'normalizePhoneNumbersInSheet')
+    .addSeparator()
+    .addItem('2. Синхронизировать клиентов', 'syncCustomersWithCrmApi')
+    .addItem('3. Создать заказ из выделенной строки', 'createOrderFromSelectedRow')
+    .addSeparator()
+    .addItem('❌ Удалить клиента по ID', 'deleteCustomerByIdWithCrmApi')
+    .addSeparator()
+    .addSubMenu(debugMenu)
+    .addToUi();
+}
+
+// =================================================================================
+// --- ОСНОВНЫЕ ФУНКЦИИ ---
+// =================================================================================
+
+/**
+ * Главная функция синхронизации клиентов.
+ */
+function syncCustomersWithCrmApi() {
+  const sheet = SpreadsheetApp.getActiveSheet();
+  const dataRange = sheet.getDataRange();
+  const values = dataRange.getValues();
+  const headers = values[0];
+  prepareSheetForSync(sheet, headers);
+  const headerMap = createHeaderMap(headers);
+  const ui = SpreadsheetApp.getUi();
+  ui.alert("Начинаю синхронизацию клиентов...");
+  try {
+    CACHE.remove('ERPLY_CUSTOMER_GROUPS_V2');
+    const crmUrl = getServiceEndpoints()[CRM_API_KEY].url;
+    const allCustomerGroups = getCustomerGroupsFromErply(crmUrl);
+    let individualsToCreate = [];
+    let businessesToCreate = [];
+    for (let i = 1; i < values.length; i++) {
+      const rowIndex = i + 1;
+      const statusCell = sheet.getRange(rowIndex, headerMap[SETTINGS.columnNames.customerStatus] + 1);
+      if (statusCell.getValue() !== "" && !String(statusCell.getValue()).startsWith("❌")) continue;
+      try {
+        const rowData = parseRow(values[i], headerMap);
+        statusCell.setValue("⏳ Поиск клиента...");
+        SpreadsheetApp.flush();
+        let foundCustomer = findExistingCustomer(crmUrl, rowData);
+        if (foundCustomer) {
+          statusCell.setValue("✅ Найден");
+          sheet.getRange(rowIndex, headerMap[SETTINGS.columnNames.erplyCustomerId] + 1).setValue(foundCustomer.id);
+        } else {
+          statusCell.setValue("⏳ Проверка адреса...");
+          SpreadsheetApp.flush();
+          const addressCheckResult = validateAndCleanAddress(rowData);
+          sheet.getRange(rowIndex, headerMap[SETTINGS.columnNames.addressStatus] + 1).setValue(addressCheckResult.status);
+          sheet.getRange(rowIndex, headerMap[SETTINGS.columnNames.suggestedAddress] + 1).setValue(addressCheckResult.suggestedAddress);
+          const creationPackage = {
+              customerPayload: prepareCustomerPayload(rowData, allCustomerGroups),
+              addressPayload: prepareAddressPayload(rowData, addressCheckResult),
+              rowIndex: rowIndex
+          };
+          if (rowData.isBusiness) { businessesToCreate.push(creationPackage); }
+          else { individualsToCreate.push(creationPackage); }
+          statusCell.setValue("⏳ В очереди на создание...");
+        }
+      } catch (e) { statusCell.setValue(`❌ Ошибка: ${e.message}`); }
+    }
+    if (individualsToCreate.length > 0) {
+      ui.alert(`Создаю ${individualsToCreate.length} новых частных клиентов...`);
+      createAndProcessInBulk(sheet, headerMap, crmUrl, individualsToCreate, false);
+    }
+    if (businessesToCreate.length > 0) {
+      ui.alert(`Создаю ${businessesToCreate.length} новых бизнес-клиентов...`);
+      createAndProcessInBulk(sheet, headerMap, crmUrl, businessesToCreate, true);
+    }
+    ui.alert("Синхронизация клиентов завершена!");
+  } catch (e) { ui.alert(`Критическая ошибка: ${e.message}\n\nДетали: ${e.stack}`); }
+}
+
+/**
+ * Главная функция создания заказа из выделенной строки. (ИСПРАВЛЕННАЯ ВЕРСИЯ)
+ */
+function createOrderFromSelectedRow() {
+    const sheet = SpreadsheetApp.getActiveSheet();
+    const ui = SpreadsheetApp.getUi();
+    const ButtonSet = ui.ButtonSet; // Выносим ButtonSet в отдельную переменную для надежности
+
+    const range = sheet.getActiveRange();
+
+    if (!range || range.getNumRows() !== 1 || range.getRow() === 1) {
+        ui.alert('Ошибка', 'Пожалуйста, выделите ровно одну строку с данными заказа (не заголовок).', ButtonSet.OK);
+        return;
+    }
+
+    const rowIndex = range.getRow();
+    const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    const rowValues = sheet.getRange(rowIndex, 1, 1, sheet.getLastColumn()).getValues()[0];
+    
+    if (headers.indexOf(SETTINGS.columnNames.orderStatus) === -1) {
+        sheet.insertColumnAfter(sheet.getLastColumn());
+        const newColIndex = sheet.getLastColumn();
+        sheet.getRange(1, newColIndex).setValue(SETTINGS.columnNames.orderStatus);
+        headers.push(SETTINGS.columnNames.orderStatus);
+    }
+    const headerMap = createHeaderMap(headers);
+    const statusCell = sheet.getRange(rowIndex, headerMap[SETTINGS.columnNames.orderStatus] + 1);
+
+    try {
+        statusCell.setValue('⏳ Подготовка данных...');
+        const customerId = rowValues[headerMap[SETTINGS.columnNames.erplyCustomerId]];
+        if (!customerId) {
+            throw new Error("Клиент не найден (нет ErplyCustomerID). Сначала синхронизируйте клиентов.");
+        }
+
+        const mainSKU = rowValues[headerMap[SETTINGS.columnNames.sku]];
+        const itemPrice = rowValues[headerMap[SETTINGS.columnNames.itemPrice]];
+        const shippingPrice = rowValues[headerMap[SETTINGS.columnNames.shippingPrice]];
+        const amazonOrderId = rowValues[headerMap[SETTINGS.columnNames.amazonOrderId]];
+
+        if (!mainSKU || itemPrice == null || !amazonOrderId) {
+            throw new Error("Не все данные для заказа заполнены (order-id, sku, item-price).");
+        }
+
+        statusCell.setValue('⏳ Поиск товаров по SKU...');
+        const mainProductID = getProductIDBySKU(mainSKU);
+      
+        let orderRows = [{ productID: mainProductID, amount: 1, price: itemPrice }];
+
+        if (shippingPrice && Number(shippingPrice) > 0) {
+            const transportProductID = getProductIDBySKU(SETTINGS.transportSKU);
+            orderRows.push({ productID: transportProductID, amount: 1, price: shippingPrice });
+        }
+
+        const orderData = {
+            customerID: customerId,
+            rows: orderRows,
+            amazonOrderId: amazonOrderId,
+            warehouseID: SETTINGS.defaultWarehouseID
+        };
+      
+        statusCell.setValue('⏳ Создание заказа в Erply...');
+        const result = createSalesOrderInErply(orderData);
+        statusCell.setValue(`✅ Создан, ID: ${result.documentID}`);
+        ui.alert('Успех!', `Заказ успешно создан. ID документа: ${result.documentID}`);
+
+    } catch (e) {
+        statusCell.setValue(`❌ Ошибка: ${e.message}`);
+        ui.alert('Ошибка при создании заказа', e.message, ButtonSet.OK);
+    }
+}
+
+
+/**
+ * Отправляет запрос на создание заказа в ОСНОВНОЙ API Erply.
+ */
+function createSalesOrderInErply(orderData) {
+  const clientCode = PROPS.getProperty('ERPLY_CLIENT_CODE');
+  const sessionKey = getErplySessionKey();
+  const url = `https://${clientCode}.erply.com/api/`;
+
+  const payload = {
+    request: 'saveSalesDocument',
+    clientCode: clientCode,
+    sessionKey: sessionKey,
+    type: 'ORDER',
+    customerID: orderData.customerID,
+    warehouseID: orderData.warehouseID,
+    notes: orderData.amazonOrderId,
+    rows: JSON.stringify(orderData.rows)
+  };
+  
+  const options = { method: 'post', payload: payload, muteHttpExceptions: true };
+  const response = UrlFetchApp.fetch(url, options);
+  const json = JSON.parse(response.getContentText());
+
+  if (json.status.responseStatus !== 'ok') {
+    throw new Error(`Ошибка API Erply: ${json.status.errorField || 'Unknown field'} - Код ${json.status.errorCode}: ${json.status.request} `);
+  }
+  
+  const documentInfo = json.records && json.records[0];
+  if (!documentInfo || !documentInfo.id) throw new Error("API не вернул ID созданного документа.");
+  
+  return { documentID: documentInfo.id };
+}
+
+/**
+ * Находит ID товара по его SKU. Сначала пытается автоматически,
+ * если не получается - просит пользователя ввести ID вручную.
+ */
+function getProductIDBySKU(sku) {
+  if (!sku || String(sku).trim() === "") {
+    throw new Error("SKU товара не может быть пустым.");
+  }
+  
+  const cleanSku = String(sku).trim();
+  const cacheKey = `product_id_${cleanSku}`;
+  const cached = CACHE.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const clientCode = PROPS.getProperty('ERPLY_CLIENT_CODE');
+  const sessionKey = getErplySessionKey();
+  const url = `https://${clientCode}.erply.com/api/`;
+  
+  const payload = {
+    request: 'getProducts',
+    clientCode: clientCode,
+    sessionKey: sessionKey,
+    searchPhrase: cleanSku, 
+    searchCodeExact: 1,
+    recordsOnPage: 1
+  };
+  
+  const options = { method: 'post', payload: payload, muteHttpExceptions: true };
+  const response = UrlFetchApp.fetch(url, options);
+  const json = JSON.parse(response.getContentText());
+
+  if (json.status.responseStatus === 'ok' && json.records.length > 0) {
+    const productID = json.records[0].productID;
+    CACHE.put(cacheKey, productID, 6 * 60 * 60); // Кэшируем на 6 часов
+    return productID;
+  } else {
+    // --- РУЧНОЙ РЕЖИМ ---
+    const ui = SpreadsheetApp.getUi();
+    const result = ui.prompt(
+      'Помощь скрипту',
+      `Автоматический поиск по SKU "${cleanSku}" не удался.\n\nПожалуйста, найдите этот товар в Erply и введите его ID из адресной строки (URL).`,
+      ui.ButtonSet.OK_CANCEL
+    );
+
+    if (result.getSelectedButton() == ui.Button.OK) {
+      const manualId = result.getResponseText().trim();
+      if (!isNaN(manualId) && manualId !== "") {
+        Logger.log(`SKU "${cleanSku}" вручную сопоставлен с ID "${manualId}"`);
+        CACHE.put(cacheKey, manualId, 6 * 60 * 60); // Кэшируем ручной ввод
+        return manualId;
+      } else {
+        throw new Error("Введенный ID не является числом.");
+      }
+    } else {
+      throw new Error(`Поиск товара с SKU "${cleanSku}" был отменен пользователем.`);
+    }
+  }
+}
+
+/**
+ * Выполняет вызов к API Erply с автоматическим обновлением сессии.
+ */
+function callApi(baseUrl, method, endpoint, params, payload) {
+    const clientCode = PROPS.getProperty('ERPLY_CLIENT_CODE');
+    let url = (baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl) + endpoint;
+    if (params) { url += '?' + Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&'); }
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        const sessionKey = getErplySessionKey();
+        const options = { method: method, headers: { 'clientCode': clientCode, 'sessionKey': sessionKey }, contentType: 'application/json', muteHttpExceptions: true };
+        if (payload) options.payload = JSON.stringify(payload);
+        const response = UrlFetchApp.fetch(url, options);
+        const responseCode = response.getResponseCode();
+        const responseBody = response.getContentText();
+        if (responseCode >= 200 && responseCode < 300) { return responseBody ? JSON.parse(responseBody) : {}; }
+        let parsedBody = {};
+        try { parsedBody = JSON.parse(responseBody); } catch (e) {}
+        if (attempt === 1 && ((responseCode === 401) || (responseCode === 400 && parsedBody.message && parsedBody.message.includes("session key is expired")))) {
+            Logger.log("Ключ сессии истёк. Получаю новый и повторяю запрос...");
+            CACHE.remove('ERPLY_SESSIONKEY');
+            continue;
+        }
+        throw new Error(`HTTP ${responseCode} (${url}): ${parsedBody.message || responseBody}`);
+    }
+}
+
+function getErplySessionKey() {
+  const cachedKey = CACHE.get('ERPLY_SESSIONKEY');
+  if (cachedKey) return cachedKey;
+  const clientCode = PROPS.getProperty('ERPLY_CLIENT_CODE');
+  const username = PROPS.getProperty('ERPLY_USERNAME');
+  const password = PROPS.getProperty('ERPLY_PASSWORD');
+  if (!clientCode || !username || !password) throw new Error('Учетные данные Erply не найдены в свойствах скрипта.');
+  const url = `https://${clientCode}.erply.com/api/`;
+  const payload = { clientCode, username, password, request: 'verifyUser' };
+  const response = UrlFetchApp.fetch(url, { method: 'post', payload, muteHttpExceptions: true });
+  const data = JSON.parse(response.getContentText());
+  if (data?.status?.responseStatus !== 'ok') throw new Error(`Ошибка аутентификации Erply: ${data?.status?.errorField || 'Неизвестная ошибка'}`);
+  const sessionKey = data.records?.[0]?.sessionKey;
+  if (!sessionKey) throw new Error('Не удалось получить sessionKey.');
+  CACHE.put('ERPLY_SESSIONKEY', sessionKey, 2 * 60 * 60);
+  return sessionKey;
+}
+
+function getServiceEndpoints() {
+  const cacheKey = 'ERPLY_SERVICE_ENDPOINTS';
+  const cached = CACHE.get(cacheKey);
+  if (cached) return JSON.parse(cached);
+  const clientCode = PROPS.getProperty('ERPLY_CLIENT_CODE');
+  const url = `https://${clientCode}.erply.com/api/`;
+  const payload = { clientCode: clientCode, request: 'getServiceEndpoints' };
+  const response = UrlFetchApp.fetch(url, { method: 'post', payload: payload, muteHttpExceptions: true });
+  const json = JSON.parse(response.getContentText());
+  if (json.status.responseStatus !== 'ok') throw new Error("Не удалось получить список эндпоинтов API Erply.");
+  const endpoints = json.records[0];
+  CACHE.put(cacheKey, JSON.stringify(endpoints), 6 * 60 * 60);
+  return endpoints;
+}
+
+function createHeaderMap(headers) {
+  return headers.reduce((acc, header, index) => {
+    acc[header] = index;
+    return acc;
+  }, {});
+}
+
+function createAndProcessInBulk(sheet, headerMap, crmUrl, packages, isBusiness) {
+  const endpoint = isBusiness ? '/v1/customers/businesses/bulk' : '/v1/customers/individuals/bulk';
+  for (let i = 0; i < packages.length; i += SETTINGS.bulkRequestSize) {
+    const chunk = packages.slice(i, i + SETTINGS.bulkRequestSize);
+    const customerPayloads = chunk.map(p => p.customerPayload);
+    try {
+      const response = callApi(crmUrl, 'POST', endpoint, null, { "requests": customerPayloads });
+      const results = response.results;
+      if (!results) throw new Error("Bulk API не вернул массив 'results'.");
+      results.forEach((result, index) => {
+        const originalPackage = chunk[index];
+        const statusCell = sheet.getRange(originalPackage.rowIndex, headerMap[SETTINGS.columnNames.customerStatus] + 1);
+        if (result.resourceID) {
+          const newCustomerId = result.resourceID;
+          sheet.getRange(originalPackage.rowIndex, headerMap[SETTINGS.columnNames.erplyCustomerId] + 1).setValue(newCustomerId);
+          try {
+            statusCell.setValue("⏳ Создание адреса...");
+            const addressPayload = originalPackage.addressPayload;
+            addressPayload.customerId = newCustomerId;
+            callApi(crmUrl, 'POST', '/v1/addresses', null, addressPayload);
+            statusCell.setValue("✅ Создан");
+          } catch (addrErr) {
+            statusCell.setValue(`✅ ID ${newCustomerId} создан, ❌ ошибка адреса: ${addrErr.message}`);
+          }
+        } else {
+          statusCell.setValue(`❌ Ошибка создания: ${result.message || "Неизвестная ошибка"}`);
+        }
+      });
+    } catch (bulkErr) {
+      chunk.forEach(p => {
+        sheet.getRange(p.rowIndex, headerMap[SETTINGS.columnNames.customerStatus] + 1).setValue(`❌ Ошибка Bulk: ${bulkErr.message}`);
+      });
+    }
+  }
+}
+
+function prepareCustomerPayload(originalData, allCustomerGroups) {
+  const groupId = findCustomerGroupID(allCustomerGroups, originalData.countryCode);
+  if (!groupId) throw new Error(`Не найдена группа для страны '${originalData.countryCode}'.`);
+  const [firstName, lastName] = parseFullName(originalData.recipientName);
+  const customerType = getCustomerTypeByCountry(originalData.countryCode);
+  let notes = '';
+  if (originalData.buyerName && originalData.recipientName && originalData.buyerName.trim().toLowerCase() !== originalData.recipientName.trim().toLowerCase()) {
+    notes = `Order placed by: ${originalData.buyerName} (${originalData.email})`;
+  }
+  let payload = {
+    customerGroupId: groupId, type: customerType, mail: originalData.email,
+    phone: originalData.phone, mobile: originalData.phone, notes: notes
+  };
+  if (originalData.isBusiness) {
+    payload.name = originalData.recipientName;
+    payload.typeId = SETTINGS.defaultBusinessTypeId;
+  } else {
+    payload.firstName = firstName;
+    payload.lastName = lastName;
+  }
+  return payload;
+}
+
+function prepareAddressPayload(originalData, addressResult) {
+  const street = addressResult.cleanStreet || [originalData.address1, originalData.address2, originalData.address3].filter(Boolean).join(' ');
+  return {
+    typeId: SETTINGS.defaultAddressTypeId, street: street,
+    address2: addressResult.leftovers || '',
+    city: addressResult.cleanCity || originalData.city,
+    postCode: String(addressResult.cleanZip || originalData.zipCode),
+    country: originalData.countryCode
+  };
+}
+
+function validateAndCleanAddress(rowData) {
+    const apiKey = PROPS.getProperty('GOOGLE_API_KEY');
+    if (!apiKey) throw new Error("API-ключ Google не найден в свойствах скрипта.");
+    let addressLines = [rowData.address1, rowData.address2, rowData.address3].filter(line => String(line || '').trim() !== '');
+    let requestBody = { address: { regionCode: rowData.countryCode, locality: rowData.city, postalCode: String(rowData.zipCode), addressLines: addressLines } };
+    let json = sendValidationRequest(requestBody, apiKey);
+    let result = parseValidationResponse(json, rowData, addressLines);
+    if (result.status.startsWith('❌') || (result.status.startsWith('⚠️') && !json.result?.verdict?.hasInferredComponents)) {
+        Logger.log(`Первая попытка для адреса "${addressLines.join(', ')}" не дала точного результата. Пробую свободную форму...`);
+        const fullAddressString = [rowData.address1, rowData.address2, rowData.address3, rowData.city, rowData.postalCode].filter(part => String(part || '').trim() !== '').join(', ');
+        let fallbackRequestBody = { address: { regionCode: rowData.countryCode, addressLines: [fullAddressString] } };
+        let fallbackJson = sendValidationRequest(fallbackRequestBody, apiKey);
+        let fallbackResult = parseValidationResponse(fallbackJson, rowData, addressLines);
+        if (!fallbackResult.status.startsWith('❌')) {
+            Logger.log("Вторая попытка была успешнее. Использую ее результат.");
+            result = fallbackResult;
+        }
+    }
+    return result;
+}
+
+function sendValidationRequest(requestBody, apiKey) {
+    const url = `https://addressvalidation.googleapis.com/v1:validateAddress?key=${apiKey}`;
+    const options = { method: 'post', contentType: 'application/json', payload: JSON.stringify(requestBody), muteHttpExceptions: true };
+    const response = UrlFetchApp.fetch(url, options);
+    return JSON.parse(response.getContentText());
+}
+
+function parseValidationResponse(json, rowData, originalAddressLines) {
+    let result = {
+        status: '❌ Не найден', suggestedAddress: json.result?.verdict?.validationGranularity || 'Нет ответа от Google',
+        cleanStreet: '', leftovers: '', cleanCity: '', cleanZip: ''
+    };
+    if (json.result && json.result.address) {
+        const verdict = json.result.verdict;
+        const address = json.result.address;
+        result.suggestedAddress = address.formattedAddress;
+        result.cleanCity = address.postalAddress.locality;
+        result.cleanZip = address.postalAddress.postalCode;
+        result.cleanStreet = (address.postalAddress.addressLines || []).join(' ');
+        let leftoverParts = new Set();
+        if (rowData.isBusiness) { leftoverParts.add(rowData.recipientName); }
+        else if (rowData.buyerName && rowData.recipientName && rowData.buyerName.trim().toLowerCase() !== rowData.recipientName.trim().toLowerCase()) { leftoverParts.add(rowData.recipientName); }
+        originalAddressLines.forEach(line => { if (result.suggestedAddress && !result.suggestedAddress.toLowerCase().includes(line.toLowerCase())) { leftoverParts.add(line); } });
+        result.leftovers = Array.from(leftoverParts).join(', ');
+        if (verdict.validationGranularity === 'PREMISE' || verdict.validationGranularity === 'SUB_PREMISE') { result.status = '✅ Проверен'; }
+        else if (verdict.addressComplete) { result.status = '✅⚠️ Проверен, но не до дома'; }
+        else { result.status = '⚠️ Требует проверки'; }
+    }
+    return result;
+}
+
+function getCustomerGroupsFromErply(crmUrl) {
+  const cacheKey = 'ERPLY_CUSTOMER_GROUPS_V2';
+  const cached = CACHE.get(cacheKey);
+  if (cached) return JSON.parse(cached);
+  const groupsFromApi = callApi(crmUrl, 'GET', '/v1/customers/groups', { take: 1000 });
+  const transformedGroups = groupsFromApi.map(group => {
+    const groupName = group.name.et || group.name.en || (Object.values(group.name)[0] || '');
+    return { customerGroupID: group.id, name: groupName.trim() };
+  });
+  CACHE.put(cacheKey, JSON.stringify(transformedGroups), 6 * 60 * 60);
+  return transformedGroups;
+}
+
+function findExistingCustomer(crmUrl, data) {
+  if (data.email) {
+    const byEmail = callApi(crmUrl, 'GET', '/v1/customers', { mail: data.email });
+    if (byEmail.length > 0) return byEmail[0];
+  }
+  if (data.phone) {
+    const byMobile = callApi(crmUrl, 'GET', '/v1/customers', { mobile: data.phone });
+    if (byMobile.length > 0) return byMobile[0];
+    const byPhone = callApi(crmUrl, 'GET', '/v1/customers', { phone: data.phone });
+    if (byPhone.length > 0) return byPhone[0];
+  }
+  return null;
+}
+
+function findCustomerGroupID(allGroups, countryCode) {
+  const groupNameToFind = COUNTRY_CODE_TO_GROUP_NAME[countryCode];
+  const targetGroup = allGroups.find(g => g.name === groupNameToFind);
+  if (targetGroup) return targetGroup.customerGroupID;
+  const fallbackGroup = allGroups.find(g => g.name === 'Muud maad');
+  return fallbackGroup ? fallbackGroup.customerGroupID : null;
+}
+
+function getCustomerTypeByCountry(countryCode) {
+  if (countryCode === 'EE') return 'DOMESTIC';
+  if (EU_COUNTRY_CODES.includes(countryCode)) return 'EU_WITH_VAT';
+  return 'OUTSIDE_EU';
+}
+
+function parseFullName(fullName) {
+  if (!fullName) return ["", ""];
+  const parts = String(fullName).trim().split(/\s+/);
+  const lastName = parts.pop() || "";
+  const firstName = parts.join(" ");
+  return [firstName, lastName];
+}
+
+function prepareSheetForSync(sheet, headers) {
+  const neededColumns = [SETTINGS.columnNames.customerStatus, SETTINGS.columnNames.erplyCustomerId, SETTINGS.columnNames.addressStatus, SETTINGS.columnNames.suggestedAddress];
+  neededColumns.forEach(colName => {
+    if (headers.indexOf(colName) === -1) {
+      const lastCol = headers.length > 0 ? headers.length : 1;
+      sheet.insertColumnAfter(lastCol);
+      sheet.getRange(1, lastCol + 1).setValue(colName);
+      headers.push(colName);
+    }
+  });
+}
+
+function parseRow(row, headerMap) {
+  const data = {};
+  for (const key in SETTINGS.columnNames) {
+    const colName = SETTINGS.columnNames[key];
+    const colIndex = headerMap[colName];
+    if (colIndex !== undefined) {
+      const val = row[colIndex];
+      data[key] = (key === 'isBusiness') ? (val === true || String(val).toLowerCase() === 'true' || val === 1 || val === '1') : val;
+    }
+  }
+  data.phone = normalizePhoneNumber(data.phone, data.countryCode);
+  return data;
+}
+
+function normalizePhoneNumbersInSheet(){const e=SpreadsheetApp.getActiveSheet(),t=e.getDataRange(),r=t.getValues(),s=r[0],n=s.indexOf(SETTINGS.columnNames.phone),a=s.indexOf(SETTINGS.columnNames.countryCode);if(-1===n||-1===a)return void SpreadsheetApp.getUi().alert("Ошибка: не найдены колонки с телефонами или странами.");const o=SpreadsheetApp.getUi();o.alert("Начинаю обработку номеров..."),e.getLastRow()>1&&e.getRange(2,n+1,e.getLastRow()-1,1).setNumberFormat("@");for(let i=1;i<r.length;i++){const l=r[i][n],c=r[i][a],u=normalizePhoneNumber(l,c);l!==u&&e.getRange(i+1,n+1).setValue(u)}o.alert("Номера телефонов приведены к стандартному формату.")}
+function normalizePhoneNumber(e,t){if(!e||""===String(e).trim())return"";let r=String(e).trim().replace(/[ \.\/\(\)-]/g,"");return r.startsWith("00")&&(r="+"+r.substring(2)),r.startsWith("+")?r:(SETTINGS.defaultCountryCode,r.startsWith("0")?prefix+r.substring(1):prefix+r)}
+function deleteCustomerByIdWithCrmApi(){const e=SpreadsheetApp.getUi(),t=e.prompt("Удаление клиента","Введите ID клиента для удаления:",e.ButtonSet.OK_CANCEL);if(t.getSelectedButton()!==e.Button.OK||!t.getResponseText())return;const r=t.getResponseText().trim();if(isNaN(r))return void e.alert("ID должен быть числом.");if(e.alert("ПОДТВЕРЖДЕНИЕ",`Вы уверены, что хотите НАВСЕГДА удалить клиента с ID ${r}?`,e.ButtonSet.YES_NO)!==e.Button.YES)return void e.alert("Удаление отменено.");try{e.alert("Отправляю запрос на удаление...");const s=getServiceEndpoints(),n=s[CRM_API_KEY].url,a=callApi(n,"GET","/v1/customers",{ids:r});if(0===a.length)throw new Error("Клиент с таким ID не найден.");const o="PERSON"===a[0].customerType?"/v1/customers/individuals/":"/v1/customers/businesses/";callApi(n,"DELETE",o+r),e.alert("Успех!",`Клиент с ID ${r} был удален.`)}catch(i){e.alert("Ошибка при удалении",i.message,e.ButtonSet.OK)}}
+function debug_showApiEndpoints(){try{CACHE.remove("ERPLY_SERVICE_ENDPOINTS");const e=getServiceEndpoints();Logger.log(JSON.stringify(e,null,2)),SpreadsheetApp.getUi().alert("Результат в логах","Список доступных API выведен в логи.",SpreadsheetApp.getUi().ButtonSet.OK)}catch(t){SpreadsheetApp.getUi().alert("Ошибка при отладке",t.message,t.ButtonSet.OK)}}
+function debug_showAllGroupNames(){try{CACHE.remove("ERPLY_CUSTOMER_GROUPS_V2");const e=getServiceEndpoints()[CRM_API_KEY].url,t=getCustomerGroupsFromErply(e);let r=t.map(s=>`ID: ${s.customerGroupID}, Имя: "${s.name}"`);Logger.log("СПИСОК ГРУПП КЛИЕНТОВ:\n"+r.join("\n")),SpreadsheetApp.getUi().alert("Данные в логах","Названия всех групп клиентов выведены в логи.",SpreadsheetApp.getUi().ButtonSet.OK)}catch(s){SpreadsheetApp.getUi().alert("Ошибка при отладке",s.message,s.ButtonSet.OK)}}
+function debug_showBusinessCustomerTypes(){try{const e=SpreadsheetApp.getUi();e.alert("Запрашиваю типы бизнес-клиентов...");const t=getServiceEndpoints()[CRM_API_KEY].url,r=callApi(t,"GET","/v1/customers/types",null,null);if(0===r.length)return Logger.log("В вашем аккаунте не найдено ни одного типа для бизнес-клиентов."),void e.alert("Типы бизнес-клиентов не найдены.");let s="Найденные типы бизнес-клиентов:\n\n";r.forEach(n=>{const a=n.name.en||n.name.et||Object.values(n.name)[0]||"Без имени";s+=`ID: ${n.id}, Имя: "${a}"\n`}),Logger.log(s),e.alert("Готово!","Откройте логи, чтобы увидеть список ID и имен.",e.ButtonSet.OK)}catch(n){SpreadsheetApp.getUi().alert("Ошибка при отладке",n.message,n.ButtonSet.OK)}}
+function debug_findWarehouseIDByName(){const e=SpreadsheetApp.getUi();try{e.alert("Ищу все ваши склады... Результат будет в логах.");const t=PROPS.getProperty("ERPLY_CLIENT_CODE"),r=getErplySessionKey(),s=`https://${t}.erply.com/api/`,n={request:"getWarehouses",clientCode:t,sessionKey:r},a={method:"post",payload:n},o=UrlFetchApp.fetch(s,a),i=JSON.parse(o.getContentText());if("ok"!==i.status.responseStatus)throw new Error("Не удалось получить список складов.");if(0===i.records.length)return Logger.log("В вашем аккаунте Erply не найдено ни одного склада."),void e.alert("В вашем аккаунте Erply не найдено ни одного склада.");let l="Найденные склады в вашем аккаунте Erply:\n\n";i.records.forEach(c=>{l+=`✅ ID: ${c.warehouseID},    Имя: "${c.name}"\n`}),Logger.log(l),e.alert("Готово!","Откройте логи (меню \"Выполнения\"), чтобы увидеть список всех ваших складов и их ID.",e.ButtonSet.OK)}catch(c){e.alert("Ошибка при поиске складов",c.message,c.ButtonSet.OK)}}
+function debug_findProductBySKU(){const e=SpreadsheetApp.getUi(),t=e.prompt("Проверка SKU","Введите SKU товара для поиска в Erply:",e.ButtonSet.OK_CANCEL);if(t.getSelectedButton()!==e.Button.OK||!t.getResponseText())return;const r=t.getResponseText().trim();try{e.alert(`Ищу товар с SKU "${r}"... Результат будет в логах.`);const s=getProductIDBySKU(r);Logger.log(`✅ Успех! Найден товар с SKU "${r}". Его ID в Erply: ${s}`),e.alert("Успех!",`Найден товар с SKU "${r}". Его ID в Erply: ${s}`,e.ButtonSet.OK)}catch(n){Logger.log(`❌ Ошибка: ${n.message}`),e.alert("Товар не найден",n.message,e.ButtonSet.OK)}}
+function debug_findAndAnalyzeOrder(){const e=SpreadsheetApp.getUi(),t=e.prompt("Анализ заказа по номеру","Введите номер заказа, который вы видите в интерфейсе Erply (например, SO-12345):",e.ButtonSet.OK_CANCEL);if(t.getSelectedButton()!==e.Button.OK||!t.getResponseText())return;const r=t.getResponseText().trim();try{e.alert("Ищу заказ по номеру... Результат будет в логах.");const s=PROPS.getProperty("ERPLY_CLIENT_CODE"),n=getErplySessionKey(),a=`https://${s}.erply.com/api/`,o={request:"getSalesDocuments",sessionKey:n,clientCode:s,number:r,recordsOnPage:1},i={method:"post",payload:o,muteHttpExceptions:!0},l=UrlFetchApp.fetch(a,i),c=JSON.parse(l.getContentText());if("ok"!==c.status.responseStatus||0===c.records.length)throw new Error(`Не удалось найти заказ с номером "${r}" через основной API. Проверьте номер и права доступа.`);const u=c.records[0],d=u.id;Logger.log(`Найден заказ с номером "${r}". Его внутренний ID: ${d}`);const p=getServiceEndpoints()[SALES_API_KEY].url,h=callApi(p,"GET",`/v1/sales/documents/orders`,{ids:d});if(!h||0===h.length)throw new Error(`Заказ найден, но Sales API не смог получить по его ID (${d}) детальную информацию.`);const g=callApi(p,"GET",`/v1/sales/documents/${d}/rows`);Logger.log("================== 🕵️‍♂️ РЕЗУЛЬТАТ АНАЛИЗА ЗАКАЗА 🕵️‍♂️ =================="),Logger.log("--- 📋 ОСНОВНЫЕ ДАННЫЕ ДОКУМЕНТА (для заголовка) ---"),Logger.log(JSON.stringify(h[0],null,2)),Logger.log("--- 📦 СТРОКИ ДОКУМЕНТА (для товаров) ---"),Logger.log(JSON.stringify(g,null,2)),Logger.log("======================================================================"),Logger.log('➡️ ИНСТРУКЦИЯ: Сравните имена полей выше (например, "customerID", "notes", "productID", "amount") с теми, что используются в функции createSalesOrderInErply и исправьте их при необходимости.'),e.alert("Анализ завершен!","Откройте логи (меню \"Выполнения\"), чтобы увидеть полную структуру вашего заказа.",e.ButtonSet.OK)}catch(f){e.alert("Ошибка при анализе заказа",f.message,f.ButtonSet.OK)}}
